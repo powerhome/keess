@@ -538,10 +538,11 @@
         },
         "durationpy": {
             "hashes": [
-                "sha256:181898e1ae282e288f0a2291829656bf1b6b3aadf30a97993b85db4943642905",
-                "sha256:a739fe2b8972c250ff72f8e2c488d18cf25f7b852f49ee76048775d5171df30c"
+                "sha256:03e8223034b4a874c1c0022672aead4e6d7ed792bb418be3c5616f6494eb14cc",
+                "sha256:a102cfd01a9881dc2c9c91c061e9ad22953623ddc95c329d837a44e0c335e796"
             ],
-            "version": "==0.11"
+            "markers": "python_version >= '3.10'",
+            "version": "==0.12"
         },
         "frozenlist": {
             "hashes": [
