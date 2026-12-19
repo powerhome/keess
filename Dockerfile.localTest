@@ -1,4 +1,4 @@
-FROM python:3.15.1-trixie@sha256:c5075348770d14159b316d99a4f65f3771d227710877021833119b014cd1a803
+FROM python:3.15.2-trixie@sha256:9cc0e46d7d90c646f7bf5083c955ca4d7f844ce747aee9fa1784f9d99b8881b4
 
 COPY ./requirements.txt .
 RUN pip install -r requirements.txt
