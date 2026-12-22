@@ -18,7 +18,8 @@ logLevel: "info"
 
 # localCluster must be specified for the chart to work correctly.
 localCluster: ""
-kubeConfigPath: "/root/.kube/config"
+# Kept outside /root: keess runs as a non-root user and cannot read /root.
+kubeConfigPath: "/etc/keess/kube/config"
 pollingInterval: "60"
 namespacePollingInterval: "60"
 housekeepingInterval: "60"
@@ -56,13 +57,17 @@ podLabels: {}
 podSecurityContext: {}
   # fsGroup: 2000
 
-securityContext: {}
-  # capabilities:
-  #   drop:
-  #   - ALL
-  # readOnlyRootFilesystem: true
-  # runAsNonRoot: true
-  # runAsUser: 1000
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
 
 resources: {}
   # If you do want to specify resources, uncomment the following

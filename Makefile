@@ -138,7 +138,7 @@ run-background: build
 # Target to run the Docker image with the .kube directory mounted
 docker-run:
 	@echo "Running Docker image with .kube directory mounted..."
-	@docker run --rm -it -v ${HOME}/.kube:/root/.kube $(DOCKER_IMAGE_NAME):$(DOCKER_TAG) run --localCluster=$(LOCAL_CLUSTER) --logLevel=debug
+	@docker run --rm -it --user $(shell id -u):$(shell id -g) -v ${HOME}/.kube:/etc/keess/kube:ro $(DOCKER_IMAGE_NAME):$(DOCKER_TAG) run --localCluster=$(LOCAL_CLUSTER) --kubeConfigPath=/etc/keess/kube/config --logLevel=debug
 
 # Target to start local kube clusters for testing purposes
 create-local-clusters:
@@ -223,12 +223,13 @@ local-docker-run:
 	@docker run \
 	  --rm \
 		-it \
-		-v ./$(LOCAL_TEST_KUBECONFIG_FILE):/root/.kube/config \
+		--user $(shell id -u):$(shell id -g) \
+		-v ./$(LOCAL_TEST_KUBECONFIG_FILE):/etc/keess/kube/config:ro \
 		--network host \
 		$(DOCKER_IMAGE_NAME):$(DOCKER_TAG) \
 		run \
 		  --localCluster=kind-source-cluster \
-			--kubeConfigPath=/root/.kube/config \
+			--kubeConfigPath=/etc/keess/kube/config \
 			--pollingInterval=10 \
 			--housekeepingInterval=10 \
 			--namespacePollingInterval=10 \

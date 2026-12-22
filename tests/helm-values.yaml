@@ -6,7 +6,7 @@ image:
 logLevel: "debug"
 enablePprof: true
 
-kubeConfigPath: "/root/.kube/config"
+kubeConfigPath: "/etc/keess/kube/config"
 pollingInterval: "10"
 namespacePollingInterval: "10"
 housekeepingInterval: "10"
