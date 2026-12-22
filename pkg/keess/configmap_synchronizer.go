@@ -365,6 +365,12 @@ func (s *ConfigMapSynchronizer) createOrUpdate(ctx context.Context, client IKube
 		return err
 	}
 
+	// Only update objects keess created; leave pre-existing ones alone, as Service sync does.
+	if gotConfigMap.Labels[ManagedLabelSelector] != "true" {
+		s.logger.Warnf("Unmanaged ConfigMap %s already exists on cluster %s in namespace %s, skipping", gotConfigMap.Name, cluster, namespace)
+		return nil
+	}
+
 	// Update the configMap if it has changed
 	if pacConfigMap.HasChanged(*gotConfigMap) {
 		updatedConfigMap := pacConfigMap.Prepare(namespace)
