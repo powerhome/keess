@@ -365,6 +365,12 @@ func (s *SecretSynchronizer) createOrUpdate(ctx context.Context, client IKubeCli
 		return err
 	}
 
+	// Only update objects keess created; leave pre-existing ones alone, as Service sync does.
+	if gotSecret.Labels[ManagedLabelSelector] != "true" {
+		s.logger.Warnf("Unmanaged Secret %s already exists on cluster %s in namespace %s, skipping", gotSecret.Name, cluster, namespace)
+		return nil
+	}
+
 	// Update the secret if it has changed
 	if pacSecret.HasChanged(*gotSecret) {
 		updatedSecret := pacSecret.Prepare(namespace)
