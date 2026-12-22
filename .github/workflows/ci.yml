@@ -46,6 +46,9 @@ jobs:
       - name: Test
         run: go test $(go list ./... | grep -v keess/tests/e2e)
 
+      - name: Test kubeconfig-reloader validation
+        run: bash extra/kubeconfig-reloader_test.sh
+
       - name: Detect changed files
         id: changes
         run: |
