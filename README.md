@@ -56,6 +56,8 @@ Add a label to your Secret or ConfigMap to indicate the synchronization type:
 - For namespace synchronization: `keess.powerhrg.com/sync: namespace`
 - For cluster synchronization: `keess.powerhrg.com/sync: cluster`
 
+Keess only updates destination objects it created, which carry `keess.powerhrg.com/managed: "true"`. If an object with the same name already exists in a destination and lacks that label, Keess logs a warning and leaves it alone.
+
 #### Namespace Synchronization
 
 Configure which namespaces to synchronize with:
