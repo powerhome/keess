@@ -41,15 +41,17 @@ rebuild_kubeconfig() {
     }' "$1"
 }
 
-# kubeconfig_paths CONFIGS_DIR OUT_DIR prints the KUBECONFIG value to merge: the local file
-# this script wrote, then a rebuilt copy of each valid peer. Only top-level files count;
-# the reloader never uploads nested ones.
+# kubeconfig_paths LOCAL_FILE CONFIGS_DIR OUT_DIR prints the KUBECONFIG value to merge: the
+# local file this script wrote, then a rebuilt copy of each valid peer. The bucket also holds
+# this cluster's own upload, so a downloaded file with the local name is ignored. Only
+# top-level files count; the reloader never uploads nested ones.
 kubeconfig_paths() {
-    local configs=$1 out=$2 file name paths="$1/$LOCAL_CLUSTER_NAME"
+    local paths=$1 local_name configs=$2 out=$3 file name
+    local_name=$(basename "$1")
     rm -rf "$out" && mkdir -p "$out"
     for file in "$configs"/*; do
         name=$(basename "$file")
-        [[ -f $file && $name != "$LOCAL_CLUSTER_NAME" ]] || continue
+        [[ -f $file && $name != "$local_name" ]] || continue
         if valid_kubeconfig "$file" && rebuild_kubeconfig "$file" > "$out/$name"; then
             paths="$paths:$out/$name"
         else
@@ -69,9 +71,11 @@ KUBERNETES_CLUSTER_CA=$(echo "$KUBE_PUBLIC_CLUSTER_INFO" | yq '.data.kubeconfig 
 SERVICE_ACCOUNT_DIR="/var/run/secrets/kubernetes.io/serviceaccount"
 KUBERNETES_NAMESPACE=$(cat "$SERVICE_ACCOUNT_DIR"/namespace)
 KUBERNETES_USER_TOKEN=$(cat "$SERVICE_ACCOUNT_DIR"/token)
-mkdir -p "$HOME"/.kube/configs
+# Kept out of configs/, which the download below overwrites.
+LOCAL_KUBECONFIG="$HOME/.kube/local/$LOCAL_CLUSTER_NAME"
+mkdir -p "$HOME"/.kube/configs "$HOME"/.kube/local
 
-cat > "$HOME/.kube/configs/$LOCAL_CLUSTER_NAME" <<EOF
+cat > "$LOCAL_KUBECONFIG" <<EOF
 apiVersion: v1
 kind: Config
 preferences: {}
@@ -100,14 +104,14 @@ S3_BUCKET_PATH=$(echo "$S3_BUCKET_PATH" | sed 's|^/||;s|/$||')
 
 s5cmd --endpoint-url "$S3_ENDPOINT" \
       --credentials-file "$CREDENTIALS_FILE" \
-      sync "$HOME/.kube/configs/$LOCAL_CLUSTER_NAME" "s3://$S3_BUCKET/$S3_BUCKET_PATH/$LOCAL_CLUSTER_NAME"
+      sync "$LOCAL_KUBECONFIG" "s3://$S3_BUCKET/$S3_BUCKET_PATH/$LOCAL_CLUSTER_NAME"
 
 while true; do
     s5cmd --endpoint-url "$S3_ENDPOINT" \
           --credentials-file "$CREDENTIALS_FILE" \
-          sync --delete --exclude "$LOCAL_CLUSTER_NAME" "s3://$S3_BUCKET/$S3_BUCKET_PATH/*" /root/.kube/configs
+          sync --delete "s3://$S3_BUCKET/$S3_BUCKET_PATH/*" /root/.kube/configs
 
-    KUBECONFIG=$(kubeconfig_paths "$HOME/.kube/configs" "$HOME/.kube/peers")
+    KUBECONFIG=$(kubeconfig_paths "$LOCAL_KUBECONFIG" "$HOME/.kube/configs" "$HOME/.kube/peers")
     export KUBECONFIG
     kubectl config view --flatten > /root/.kube/config
     unset KUBECONFIG
