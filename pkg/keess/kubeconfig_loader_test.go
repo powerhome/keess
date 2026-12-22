@@ -2,7 +2,11 @@ package keess
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -363,4 +367,57 @@ func TestKubeconfigLoader_StartWatching(t *testing.T) {
 		},
 		)
 	}
+}
+
+func TestKubeconfigLoader_RejectsUnsafeContexts(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "exec-ran")
+	script := filepath.Join(dir, "plugin.sh")
+	assert.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o700))
+
+	const kubeconfig = `apiVersion: v1
+kind: Config
+clusters:
+- {name: safe, cluster: {server: "https://127.0.0.1:1", certificate-authority-data: Q0E=}}
+- {name: ca-path, cluster: {server: "https://127.0.0.1:1", certificate-authority: /etc/ca.crt}}
+- {name: insecure, cluster: {server: "https://127.0.0.1:1", insecure-skip-tls-verify: true}}
+users:
+- {name: token, user: {token: t}}
+- {name: cert, user: {client-certificate-data: Qw==, client-key-data: Sw==}}
+- {name: exec, user: {exec: {apiVersion: client.authentication.k8s.io/v1, interactiveMode: Never, command: %s}}}
+- {name: auth-provider, user: {auth-provider: {name: oidc}}}
+- {name: token-file, user: {tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token}}
+- {name: cert-file, user: {client-certificate: /c.crt, client-key: /c.key}}
+contexts:
+- {name: ok-token, context: {cluster: safe, user: token}}
+- {name: ok-cert, context: {cluster: safe, user: cert}}
+- {name: bad-exec, context: {cluster: safe, user: exec}}
+- {name: bad-auth-provider, context: {cluster: safe, user: auth-provider}}
+- {name: bad-token-file, context: {cluster: safe, user: token-file}}
+- {name: bad-cert-file, context: {cluster: safe, user: cert-file}}
+- {name: bad-ca-path, context: {cluster: ca-path, user: token}}
+- {name: bad-insecure, context: {cluster: insecure, user: token}}
+- {name: bad-missing-user, context: {cluster: safe, user: nobody}}
+`
+	path := filepath.Join(dir, "config")
+	assert.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf(kubeconfig, script)), 0o600))
+
+	mockLogger, _ := newMockLogger()
+	kcl := NewKubeconfigLoader(path, mockLogger, map[string]IKubeClient{}, 0, 0)
+	var built []string
+	kcl.clientFactory = func(c *rest.Config) (IKubeClient, error) {
+		// A real request would trigger exec, so prove no unsafe setting reaches the client.
+		assert.Nil(t, c.ExecProvider)
+		assert.Empty(t, c.BearerTokenFile)
+		assert.False(t, c.Insecure)
+		built = append(built, c.Host)
+		return &MockKubeClient{}, nil
+	}
+
+	kcl.LoadKubeconfig()
+
+	assert.ElementsMatch(t, []string{"ok-token", "ok-cert"}, slices.Collect(maps.Keys(kcl.remoteKubeClients.clients)))
+	assert.Len(t, built, 2)
+	_, err := os.Stat(marker)
+	assert.True(t, os.IsNotExist(err), "exec plugin must never run")
 }
