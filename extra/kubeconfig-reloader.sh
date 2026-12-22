@@ -10,7 +10,8 @@ valid_kubeconfig() {
     local name
     name=$(basename "$1")
     [[ $name =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || return 1
-    F="$name" yq -e '
+    # Look at what kubectl would load: the first document, with aliases and merge keys resolved.
+    F="$name" yq -e 'select(di == 0) | explode(.) |
         (.clusters | length) == 1 and (.users | length) == 1 and (.contexts | length) == 1 and
         .clusters[0].name == strenv(F) and
         .contexts[0].name == strenv(F) and
@@ -25,7 +26,40 @@ valid_kubeconfig() {
     ' "$1" >/dev/null 2>&1
 }
 
-# Allow tests to source the function without running the reloader.
+# rebuild_kubeconfig FILE prints a new kubeconfig holding only the checked values, so
+# kubectl never parses the peer's own file and can't read it differently than yq did.
+rebuild_kubeconfig() {
+    F="$(basename "$1")" yq -o=json 'select(di == 0) | explode(.) | {
+        "apiVersion": "v1",
+        "kind": "Config",
+        "clusters": [{"name": strenv(F), "cluster": {
+            "server": .clusters[0].cluster.server,
+            "certificate-authority-data": .clusters[0].cluster."certificate-authority-data"}}],
+        "users": [{"name": strenv(F) + "-keessServiceAccount", "user": {"token": .users[0].user.token}}],
+        "contexts": [{"name": strenv(F), "context": {
+            "cluster": strenv(F), "user": strenv(F) + "-keessServiceAccount"}}]
+    }' "$1"
+}
+
+# kubeconfig_paths CONFIGS_DIR OUT_DIR prints the KUBECONFIG value to merge: the local file
+# this script wrote, then a rebuilt copy of each valid peer. Only top-level files count;
+# the reloader never uploads nested ones.
+kubeconfig_paths() {
+    local configs=$1 out=$2 file name paths="$1/$LOCAL_CLUSTER_NAME"
+    rm -rf "$out" && mkdir -p "$out"
+    for file in "$configs"/*; do
+        name=$(basename "$file")
+        [[ -f $file && $name != "$LOCAL_CLUSTER_NAME" ]] || continue
+        if valid_kubeconfig "$file" && rebuild_kubeconfig "$file" > "$out/$name"; then
+            paths="$paths:$out/$name"
+        else
+            printf 'Skipping invalid kubeconfig: %q\n' "$name" >&2
+        fi
+    done
+    echo "$paths"
+}
+
+# Allow tests to source the functions without running the reloader.
 [[ "${BASH_SOURCE[0]}" != "$0" ]] && return 0
 
 KUBE_PUBLIC_CLUSTER_INFO=$(kubectl get cm -n kube-public cluster-info -o yaml)
@@ -73,14 +107,7 @@ while true; do
           --credentials-file "$CREDENTIALS_FILE" \
           sync --delete --exclude "$LOCAL_CLUSTER_NAME" "s3://$S3_BUCKET/$S3_BUCKET_PATH/*" /root/.kube/configs
 
-    KUBECONFIG=""
-    for file in $(find "$HOME"/.kube/configs -type f | sort); do
-        if [[ $(basename "$file") == "$LOCAL_CLUSTER_NAME" ]] || valid_kubeconfig "$file"; then
-            KUBECONFIG="$KUBECONFIG$file:"
-        else
-            echo "Skipping invalid kubeconfig: $(basename "$file")" >&2
-        fi
-    done
+    KUBECONFIG=$(kubeconfig_paths "$HOME/.kube/configs" "$HOME/.kube/peers")
     export KUBECONFIG
     kubectl config view --flatten > /root/.kube/config
     unset KUBECONFIG

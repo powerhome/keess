@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks valid_kubeconfig from kubeconfig-reloader.sh. Needs bash and yq (mikefarah v4).
+# Checks the peer validation in kubeconfig-reloader.sh. Needs bash and yq (mikefarah v4).
 set -euo pipefail
 # shellcheck source=extra/kubeconfig-reloader.sh
 source "$(dirname "$0")/kubeconfig-reloader.sh"
@@ -68,5 +68,26 @@ contexts:
   name: wc-generated
 YAML
 expect valid wc-generated
+
+# yq and kubectl must not disagree on what a file says.
+{ write wc-multi "{exec: {command: /bin/sh}}"; cat "$dir/wc-multi"; echo ---; write wc-multi "{token: abc}"; cat "$dir/wc-multi"; } > "$dir/tmp"
+mv "$dir/tmp" "$dir/wc-multi";                                           expect invalid wc-multi
+write wc-merge "{<<: *a}"
+sed -i.bak '1i\
+x: \&a {token: abc, exec: {command: /bin/sh}}
+' "$dir/wc-merge" && rm "$dir/wc-merge.bak";                             expect invalid wc-merge
+
+# Merge list: the local file as is, valid top-level peers rebuilt, everything else left out.
+configs=$dir/configs out=$dir/out
+mkdir -p "$configs/nested"
+cp "$dir/wc-good" "$dir/wc-generated" "$dir/wc-exec" "$configs/"
+echo local > "$configs/wc-local"
+cp "$dir/wc-exec" "$configs/nested/wc-local"
+cp "$dir/wc-good" "$configs/nested/wc-good"
+cp "$dir/wc-exec" "$configs/x wc-local"
+want="$configs/wc-local:$out/wc-generated:$out/wc-good"
+got=$(LOCAL_CLUSTER_NAME=wc-local kubeconfig_paths "$configs" "$out" 2>/dev/null)
+if [[ $got == "$want" ]]; then echo "ok   merge list"; else echo "FAIL merge list: $got"; fail=1; fi
+if [[ $(yq '.users[0].user.token' "$out/wc-generated") == eyJhbGciOi ]]; then echo "ok   rebuilt token"; else echo "FAIL rebuilt token"; fail=1; fi
 
 exit $fail
