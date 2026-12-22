@@ -128,51 +128,27 @@ metrics:
 
 # If you need to synchronize across different clusters you need to specify this configuration.
 # This will assume a static kubeconfig file.
+# Each context needs inline credentials (token, or client-certificate-data and client-key-data)
+# and certificate-authority-data. Keess skips contexts that use exec, auth-provider, tokenFile,
+# file paths or insecure-skip-tls-verify.
 config:
   kubeconfigContent: {}
   #   apiVersion: v1
-  #   clusters:
-  #   - cluster:
-  #       certificate-authority: fake-ca-file
-  #       server: https://1.2.3.4
-  #     name: development
-  #   - cluster:
-  #       insecure-skip-tls-verify: true
-  #       server: https://5.6.7.8
-  #     name: test
-  #   contexts:
-  #   - context:
-  #       cluster: development
-  #       namespace: frontend
-  #       user: developer
-  #     name: dev-frontend
-  #   - context:
-  #       cluster: development
-  #       namespace: storage
-  #       user: developer
-  #     name: dev-storage
-  #   - context:
-  #       cluster: test
-  #       namespace: default
-  #       user: experimenter
-  #     name: exp-test
-  #   current-context: ""
   #   kind: Config
-  #   preferences: {}
+  #   clusters:
+  #   - name: clustera
+  #     cluster:
+  #       server: https://1.2.3.4
+  #       certificate-authority-data: <base64 CA>
   #   users:
-  #   - name: developer
+  #   - name: clustera-keess
   #     user:
-  #       client-certificate: fake-cert-file
-  #       client-key: fake-key-file
-  #   - name: experimenter
-  #     user:
-  #       # Documentation note (this comment is NOT part of the command output).
-  #       # Storing passwords in Kubernetes client config is risky.
-  #       # A better alternative would be to use a credential plugin
-  #       # and store the credentials separately.
-  #       # See https://kubernetes.io/docs/reference/access-authn-authz/authentication/#client-go-credential-plugins
-  #       password: some-password
-  #       username: exp
+  #       token: <service account token>
+  #   contexts:
+  #   - name: clustera
+  #     context:
+  #       cluster: clustera
+  #       user: clustera-keess
 
 extraVolumes: []
   # - name: extra-volume

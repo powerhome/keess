@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
 type remoteKubeClient struct {
@@ -118,7 +119,14 @@ func (k *KubeconfigLoader) LoadKubeconfig() {
 	k.logger.Debug("Locked remote clients mutex for assignment")
 	var initializedClustersName []string
 	for _, cluster := range remoteClustersName {
-		remoteClusterConfig, err := BuildConfigWithContextFromFlags(cluster, k.path)
+		if err := validateContext(kubeConfig, cluster); err != nil {
+			metrics.ErrorCount.Inc()
+			metrics.RemoteInitFailed.WithLabelValues(cluster).Set(1)
+			k.logger.Errorf("Rejected kubeconfig context '%s': %s", cluster, err)
+			continue
+		}
+		// Build from the validated in-memory config, not the file, which may have changed since.
+		remoteClusterConfig, err := clientcmd.NewNonInteractiveClientConfig(*kubeConfig, cluster, &clientcmd.ConfigOverrides{}, nil).ClientConfig()
 		if err != nil {
 			metrics.ErrorCount.Inc()
 			k.logger.Errorf("Error building kubeconfig for cluster '%s': %s", cluster, err)
@@ -265,4 +273,33 @@ func BuildConfigWithContextFromFlags(context string, kubeconfigPath string) (*re
 		&clientcmd.ConfigOverrides{
 			CurrentContext: context,
 		}).ClientConfig()
+}
+
+// validateContext accepts only contexts whose credentials are inline in the kubeconfig.
+// Anything that makes client-go run a command, read a local file or skip TLS
+// verification is rejected before a client is built.
+func validateContext(config *clientcmdapi.Config, name string) error {
+	ctx := config.Contexts[name]
+	user, ok := config.AuthInfos[ctx.AuthInfo]
+	if !ok {
+		return fmt.Errorf("user %q not found", ctx.AuthInfo)
+	}
+	cluster, ok := config.Clusters[ctx.Cluster]
+	if !ok {
+		return fmt.Errorf("cluster %q not found", ctx.Cluster)
+	}
+
+	switch {
+	case user.Exec != nil:
+		return fmt.Errorf("user %q: exec is not allowed", ctx.AuthInfo)
+	case user.AuthProvider != nil:
+		return fmt.Errorf("user %q: auth-provider is not allowed", ctx.AuthInfo)
+	case user.TokenFile != "", user.ClientCertificate != "", user.ClientKey != "":
+		return fmt.Errorf("user %q: file paths are not allowed, use inline data", ctx.AuthInfo)
+	case cluster.CertificateAuthority != "":
+		return fmt.Errorf("cluster %q: certificate-authority path is not allowed, use certificate-authority-data", ctx.Cluster)
+	case cluster.InsecureSkipTLSVerify:
+		return fmt.Errorf("cluster %q: insecure-skip-tls-verify is not allowed", ctx.Cluster)
+	}
+	return nil
 }
