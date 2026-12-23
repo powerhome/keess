@@ -90,7 +90,7 @@ spec:
           volumeMounts:
           {{- end }}
           {{- if .Values.config.kubeconfigContent }}
-            - mountPath: /root/.kube
+            - mountPath: {{ dir .Values.kubeConfigPath }}
               name: config
               readOnly: true
           {{- end }}
