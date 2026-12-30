@@ -2,11 +2,14 @@ package keess
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/rest"
 )
 
@@ -420,4 +424,131 @@ contexts:
 
 	assert.ElementsMatch(t, []string{"ok-token", "ok-cert"}, slices.Collect(maps.Keys(kcl.remoteKubeClients.clients)))
 	assert.Len(t, built, 2)
+}
+
+// flakyKubeClient fails ServerVersion while down is true.
+type flakyKubeClient struct {
+	MockKubeClient
+	down *atomic.Bool
+}
+
+func (c *flakyKubeClient) ServerVersion() (*version.Info, error) {
+	if c.down.Load() {
+		return nil, errors.New("unreachable")
+	}
+	return c.MockKubeClient.ServerVersion()
+}
+
+func TestKubeconfigLoader_RetriesUnreachableRemotes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	const flakyContext = "- {name: flaky, context: {cluster: flaky, user: u}}\n"
+	const config = `apiVersion: v1
+kind: Config
+clusters:
+- {name: up, cluster: {server: "https://up"}}
+- {name: flaky, cluster: {server: "https://flaky"}}
+- {name: bad, cluster: {server: "https://bad", insecure-skip-tls-verify: true}}
+users:
+- {name: u, user: {token: t}}
+contexts:
+- {name: up, context: {cluster: up, user: u}}
+- {name: bad, context: {cluster: bad, user: u}}
+` + flakyContext
+	assert.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+
+	var up, flaky atomic.Bool
+	flaky.Store(true)
+	var upBuilds, flakyBuilds atomic.Int32
+	logger, logs := newMockLogger()
+	kcl := NewKubeconfigLoader(path, logger, map[string]IKubeClient{}, 0, 0)
+	kcl.retryInterval = time.Millisecond
+	kcl.clientFactory = func(c *rest.Config) (IKubeClient, error) {
+		if c.Host == "https://up" {
+			upBuilds.Add(1)
+			return &flakyKubeClient{down: &up}, nil
+		}
+		flakyBuilds.Add(1)
+		return &flakyKubeClient{down: &flaky}, nil
+	}
+	connected := func() []string {
+		kcl.remoteKubeClients.mutex.Lock()
+		defer kcl.remoteKubeClients.mutex.Unlock()
+		return slices.Sorted(maps.Keys(kcl.remoteKubeClients.clients))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	kcl.StartWatching(ctx)
+
+	// Keeps retrying the unreachable remote, and leaves the healthy one alone.
+	assert.Eventually(t, func() bool { return flakyBuilds.Load() >= 3 }, 5*time.Second, 5*time.Millisecond)
+	assert.Equal(t, []string{"up"}, connected())
+
+	// Connects once it is back, without any change to the file, then stops retrying.
+	flaky.Store(false)
+	assert.Eventually(t, func() bool { return len(connected()) == 2 }, 5*time.Second, 5*time.Millisecond)
+	assert.Equal(t, []string{"flaky", "up"}, connected())
+	builds := flakyBuilds.Load()
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, builds, flakyBuilds.Load(), "should stop retrying once connected")
+	assert.Equal(t, int32(1), upBuilds.Load(), "should not rebuild the healthy client")
+
+	// A rejected context can't become valid until the file changes, so it is not retried.
+	assert.Equal(t, 1, logs.FilterMessageSnippet("Rejected kubeconfig context 'bad'").Len())
+
+	// A remote removed from the kubeconfig is not retried any more.
+	flaky.Store(true)
+	assert.NoError(t, os.WriteFile(path, []byte(config+"# changed\n"), 0o600))
+	assert.Eventually(t, func() bool { return flakyBuilds.Load() >= builds+3 }, 5*time.Second, 5*time.Millisecond)
+	upBefore := upBuilds.Load()
+	assert.NoError(t, os.WriteFile(path, []byte(strings.Replace(config, flakyContext, "", 1)), 0o600))
+	assert.Eventually(t, func() bool { return upBuilds.Load() > upBefore }, 5*time.Second, 5*time.Millisecond)
+	builds = flakyBuilds.Load()
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, builds, flakyBuilds.Load(), "should stop retrying a removed remote")
+}
+
+func TestKubeconfigLoader_RetryBackoff(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	const config = `apiVersion: v1
+kind: Config
+clusters:
+- {name: down, cluster: {server: "https://down"}}
+users:
+- {name: u, user: {token: t}}
+contexts:
+- {name: down, context: {cluster: down, user: u}}
+`
+	assert.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+
+	var down atomic.Bool
+	down.Store(true)
+	tries := 0
+	logger, _ := newMockLogger()
+	kcl := NewKubeconfigLoader(path, logger, map[string]IKubeClient{}, 0, 0)
+	defer kcl.Cleanup()
+	kcl.clientFactory = func(*rest.Config) (IKubeClient, error) {
+		tries++
+		return &flakyKubeClient{down: &down}, nil
+	}
+	// triedOn runs n retry intervals and returns the ones that tried the remote.
+	triedOn := func(n int) (ticks []int) {
+		for tick := 1; tick <= n; tick++ {
+			before := tries
+			kcl.retryUnreachable()
+			if tries > before {
+				ticks = append(ticks, tick)
+			}
+		}
+		return ticks
+	}
+
+	kcl.LoadKubeconfig()
+	// Waits 1, 2, 4 and 8 intervals, then 10 every time, and never gives up.
+	assert.Equal(t, []int{1, 3, 7, 15, 25, 35, 45}, triedOn(50))
+
+	// A changed kubeconfig starts the backoff over.
+	assert.NoError(t, os.WriteFile(path, []byte(config+"# changed\n"), 0o600))
+	kcl.LoadKubeconfig()
+	assert.Equal(t, []int{1, 3, 7}, triedOn(10))
 }

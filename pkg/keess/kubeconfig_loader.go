@@ -16,6 +16,12 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
+// Remotes that could not be reached are tried again after 30s, 1m, 2m, 4m, then every 5m.
+const (
+	remoteRetryInterval = 30 * time.Second
+	maxRetryTicks       = 10 // longest wait between tries, in retry intervals
+)
+
 type remoteKubeClient struct {
 	mutex   *sync.Mutex
 	clients map[string]IKubeClient
@@ -31,6 +37,12 @@ type KubeconfigLoader struct {
 	clientFactory     func(config *rest.Config) (IKubeClient, error)
 	maxRetries        int
 	debounceDuration  time.Duration
+	retryInterval     time.Duration
+	loadMutex         sync.Mutex           // serializes loads and retries
+	kubeConfig        *clientcmdapi.Config // last config loaded, used by retries
+	unreachable       []string             // remotes in kubeConfig to try again
+	retryBackoff      int                  // current wait between tries, in retry intervals
+	retryIn           int                  // retry intervals left until the next try
 }
 
 // NewKubeconfigLoader creates a new KubeconfigLoader.
@@ -50,6 +62,7 @@ func NewKubeconfigLoader(kubeConfigPath string, logger *zap.SugaredLogger, remot
 		clientFactory:     nil,
 		maxRetries:        configReloaderMaxRetries,
 		debounceDuration:  time.Duration(configReloaderDebounceTimer) * time.Millisecond,
+		retryInterval:     remoteRetryInterval,
 	}
 }
 
@@ -75,6 +88,9 @@ func (k *KubeconfigLoader) hasKubeconfigChanged() (bool, string, error) {
 
 // LoadKubeconfig loads the kubeconfig from the filesystem and initializes remote clusters.
 func (k *KubeconfigLoader) LoadKubeconfig() {
+	k.loadMutex.Lock()
+	defer k.loadMutex.Unlock()
+
 	changed, currentHash, err := k.hasKubeconfigChanged()
 	if err != nil {
 		metrics.ErrorCount.Inc()
@@ -97,6 +113,8 @@ func (k *KubeconfigLoader) LoadKubeconfig() {
 
 	// Update stored hash
 	k.lastConfigHash = currentHash
+	k.unreachable = nil
+	k.retryBackoff, k.retryIn = 1, 1
 
 	kubeConfig, err := clientcmd.LoadFromFile(k.path)
 	if err != nil { // kubeConfig is nil only if the file is empty or invalid
@@ -115,18 +133,48 @@ func (k *KubeconfigLoader) LoadKubeconfig() {
 	}
 	k.logger.Debugf("Remote clusters found in kubeconfig: %v", remoteClustersName)
 
+	k.kubeConfig = kubeConfig
+	k.connect(remoteClustersName)
+}
+
+// retryUnreachable runs once per retry interval and tries again the remotes that could not
+// be reached, waiting longer after each try, up to maxRetryTicks. It uses the config
+// already loaded, because the file may be half-written when no change event is pending.
+func (k *KubeconfigLoader) retryUnreachable() {
+	k.loadMutex.Lock()
+	defer k.loadMutex.Unlock()
+
+	if len(k.unreachable) == 0 {
+		return
+	}
+	k.retryIn--
+	if k.retryIn > 0 {
+		return
+	}
+	k.retryBackoff = min(k.retryBackoff*2, maxRetryTicks)
+	k.retryIn = k.retryBackoff
+
+	k.logger.Debugf("Retrying unreachable remote clusters: %v", k.unreachable)
+	remotes := k.unreachable
+	k.unreachable = nil
+	k.connect(remotes)
+}
+
+// connect creates a client for each named context and records the ones that can't be reached.
+// Callers must hold loadMutex.
+func (k *KubeconfigLoader) connect(remoteClustersName []string) {
 	k.remoteKubeClients.mutex.Lock()
 	k.logger.Debug("Locked remote clients mutex for assignment")
 	var initializedClustersName []string
 	for _, cluster := range remoteClustersName {
-		if err := validateContext(kubeConfig, cluster); err != nil {
+		if err := validateContext(k.kubeConfig, cluster); err != nil {
 			metrics.ErrorCount.Inc()
 			metrics.RemoteInitFailed.WithLabelValues(cluster).Set(1)
 			k.logger.Errorf("Rejected kubeconfig context '%s': %s", cluster, err)
 			continue
 		}
 		// Build from the validated in-memory config, not the file, which may have changed since.
-		remoteClusterConfig, err := clientcmd.NewNonInteractiveClientConfig(*kubeConfig, cluster, &clientcmd.ConfigOverrides{}, nil).ClientConfig()
+		remoteClusterConfig, err := clientcmd.NewNonInteractiveClientConfig(*k.kubeConfig, cluster, &clientcmd.ConfigOverrides{}, nil).ClientConfig()
 		if err != nil {
 			metrics.ErrorCount.Inc()
 			k.logger.Errorf("Error building kubeconfig for cluster '%s': %s", cluster, err)
@@ -151,6 +199,7 @@ func (k *KubeconfigLoader) LoadKubeconfig() {
 			metrics.ErrorCount.Inc()
 			metrics.RemoteInitFailed.WithLabelValues(cluster).Set(1)
 			k.logger.Errorf("Error getting server version for cluster '%s': %s", cluster, err)
+			k.unreachable = append(k.unreachable, cluster)
 			continue
 		}
 		metrics.RemoteInitFailed.WithLabelValues(cluster).Set(0)
@@ -204,8 +253,14 @@ func (k *KubeconfigLoader) StartWatching(ctx context.Context) {
 		k.logger.Debugf("Added watcher for kubeconfig file: %s", k.path)
 		k.LoadKubeconfig()
 
+		retryTicker := time.NewTicker(k.retryInterval)
+		defer retryTicker.Stop()
+
 		for {
 			select {
+			case <-retryTicker.C:
+				k.retryUnreachable()
+
 			case event, ok := <-k.watcher.Events:
 				if !ok {
 					return
