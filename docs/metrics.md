@@ -113,8 +113,9 @@ A divergence between these two metrics indicates orphans that couldn't be remove
 - `1` = Remote cluster is inaccessible or initialization failed
 
 The remote cluster initialization happens at startup time, and whenever the remote
-cluster secrets are updated and reloaded. Those events will update this metric. Note
-however that there is no periodic health check process that will update the metric.
+cluster secrets are updated and reloaded. A remote that could not be reached is tried
+again every 30 seconds until it connects. Those events will update this metric. Note
+however that there is no periodic health check of remotes that did connect.
 
 This metric is labeled by remote cluster name, allowing you to track the status of
 multiple remote clusters independently.
