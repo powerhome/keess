@@ -16,8 +16,11 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
-// remoteRetryInterval is how often remotes that could not be reached are tried again.
-const remoteRetryInterval = 30 * time.Second
+// Remotes that could not be reached are tried again after 30s, 1m, 2m, 4m, then every 5m.
+const (
+	remoteRetryInterval = 30 * time.Second
+	maxRetryTicks       = 10 // longest wait between tries, in retry intervals
+)
 
 type remoteKubeClient struct {
 	mutex   *sync.Mutex
@@ -38,6 +41,8 @@ type KubeconfigLoader struct {
 	loadMutex         sync.Mutex           // serializes loads and retries
 	kubeConfig        *clientcmdapi.Config // last config loaded, used by retries
 	unreachable       []string             // remotes in kubeConfig to try again
+	retryBackoff      int                  // current wait between tries, in retry intervals
+	retryIn           int                  // retry intervals left until the next try
 }
 
 // NewKubeconfigLoader creates a new KubeconfigLoader.
@@ -109,6 +114,7 @@ func (k *KubeconfigLoader) LoadKubeconfig() {
 	// Update stored hash
 	k.lastConfigHash = currentHash
 	k.unreachable = nil
+	k.retryBackoff, k.retryIn = 1, 1
 
 	kubeConfig, err := clientcmd.LoadFromFile(k.path)
 	if err != nil { // kubeConfig is nil only if the file is empty or invalid
@@ -131,7 +137,8 @@ func (k *KubeconfigLoader) LoadKubeconfig() {
 	k.connect(remoteClustersName)
 }
 
-// retryUnreachable tries again the remotes that could not be reached. It uses the config
+// retryUnreachable runs once per retry interval and tries again the remotes that could not
+// be reached, waiting longer after each try, up to maxRetryTicks. It uses the config
 // already loaded, because the file may be half-written when no change event is pending.
 func (k *KubeconfigLoader) retryUnreachable() {
 	k.loadMutex.Lock()
@@ -140,6 +147,13 @@ func (k *KubeconfigLoader) retryUnreachable() {
 	if len(k.unreachable) == 0 {
 		return
 	}
+	k.retryIn--
+	if k.retryIn > 0 {
+		return
+	}
+	k.retryBackoff = min(k.retryBackoff*2, maxRetryTicks)
+	k.retryIn = k.retryBackoff
+
 	k.logger.Debugf("Retrying unreachable remote clusters: %v", k.unreachable)
 	remotes := k.unreachable
 	k.unreachable = nil

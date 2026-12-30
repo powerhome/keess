@@ -114,8 +114,9 @@ A divergence between these two metrics indicates orphans that couldn't be remove
 
 The remote cluster initialization happens at startup time, and whenever the remote
 cluster secrets are updated and reloaded. A remote that could not be reached is tried
-again every 30 seconds until it connects. Those events will update this metric. Note
-however that there is no periodic health check of remotes that did connect.
+again after 30 seconds, then 1, 2 and 4 minutes, then every 5 minutes until it connects.
+Those events will update this metric. Note however that there is no periodic health
+check of remotes that did connect.
 
 This metric is labeled by remote cluster name, allowing you to track the status of
 multiple remote clusters independently.

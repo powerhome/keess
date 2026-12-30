@@ -461,7 +461,7 @@ contexts:
 	var upBuilds, flakyBuilds atomic.Int32
 	logger, logs := newMockLogger()
 	kcl := NewKubeconfigLoader(path, logger, map[string]IKubeClient{}, 0, 0)
-	kcl.retryInterval = 10 * time.Millisecond
+	kcl.retryInterval = time.Millisecond
 	kcl.clientFactory = func(c *rest.Config) (IKubeClient, error) {
 		if c.Host == "https://up" {
 			upBuilds.Add(1)
@@ -506,4 +506,49 @@ contexts:
 	builds = flakyBuilds.Load()
 	time.Sleep(100 * time.Millisecond)
 	assert.Equal(t, builds, flakyBuilds.Load(), "should stop retrying a removed remote")
+}
+
+func TestKubeconfigLoader_RetryBackoff(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	const config = `apiVersion: v1
+kind: Config
+clusters:
+- {name: down, cluster: {server: "https://down"}}
+users:
+- {name: u, user: {token: t}}
+contexts:
+- {name: down, context: {cluster: down, user: u}}
+`
+	assert.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+
+	var down atomic.Bool
+	down.Store(true)
+	tries := 0
+	logger, _ := newMockLogger()
+	kcl := NewKubeconfigLoader(path, logger, map[string]IKubeClient{}, 0, 0)
+	defer kcl.Cleanup()
+	kcl.clientFactory = func(*rest.Config) (IKubeClient, error) {
+		tries++
+		return &flakyKubeClient{down: &down}, nil
+	}
+	// triedOn runs n retry intervals and returns the ones that tried the remote.
+	triedOn := func(n int) (ticks []int) {
+		for tick := 1; tick <= n; tick++ {
+			before := tries
+			kcl.retryUnreachable()
+			if tries > before {
+				ticks = append(ticks, tick)
+			}
+		}
+		return ticks
+	}
+
+	kcl.LoadKubeconfig()
+	// Waits 1, 2, 4 and 8 intervals, then 10 every time, and never gives up.
+	assert.Equal(t, []int{1, 3, 7, 15, 25, 35, 45}, triedOn(50))
+
+	// A changed kubeconfig starts the backoff over.
+	assert.NoError(t, os.WriteFile(path, []byte(config+"# changed\n"), 0o600))
+	kcl.LoadKubeconfig()
+	assert.Equal(t, []int{1, 3, 7}, triedOn(10))
 }
