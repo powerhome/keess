@@ -61,6 +61,22 @@ kubeconfig_paths() {
     echo "$paths"
 }
 
+# download_peers CONFIGS_DIR replaces CONFIGS_DIR with a fresh copy of the bucket. Not `s5cmd
+# sync`: it skips a file whose size matches and whose local copy isn't older, so a token
+# rotated in the same second as the last download would never arrive (CIR-0003). If the
+# download fails, the last copy stays, or keess would drop every peer.
+download_peers() {
+    local configs=$1 new=$1.new
+    rm -rf "$new" && mkdir -p "$new"
+    if s5cmd --endpoint-url "$S3_ENDPOINT" \
+             --credentials-file "$CREDENTIALS_FILE" \
+             cp "s3://$S3_BUCKET/$S3_BUCKET_PATH/*" "$new/"; then
+        rm -rf "$configs" && mv "$new" "$configs"
+    else
+        echo "Peer download failed, keeping the last copy" >&2
+    fi
+}
+
 # Allow tests to source the functions without running the reloader.
 [[ "${BASH_SOURCE[0]}" != "$0" ]] && return 0
 
@@ -104,12 +120,10 @@ S3_BUCKET_PATH=$(echo "$S3_BUCKET_PATH" | sed 's|^/||;s|/$||')
 
 s5cmd --endpoint-url "$S3_ENDPOINT" \
       --credentials-file "$CREDENTIALS_FILE" \
-      sync "$LOCAL_KUBECONFIG" "s3://$S3_BUCKET/$S3_BUCKET_PATH/$LOCAL_CLUSTER_NAME"
+      cp "$LOCAL_KUBECONFIG" "s3://$S3_BUCKET/$S3_BUCKET_PATH/$LOCAL_CLUSTER_NAME"
 
 while true; do
-    s5cmd --endpoint-url "$S3_ENDPOINT" \
-          --credentials-file "$CREDENTIALS_FILE" \
-          sync --delete "s3://$S3_BUCKET/$S3_BUCKET_PATH/*" /root/.kube/configs
+    download_peers "$HOME/.kube/configs"
 
     KUBECONFIG=$(kubeconfig_paths "$LOCAL_KUBECONFIG" "$HOME/.kube/configs" "$HOME/.kube/peers")
     export KUBECONFIG

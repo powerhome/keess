@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the peer validation in kubeconfig-reloader.sh. Needs bash and yq (mikefarah v4).
+# Checks the peer download and validation in kubeconfig-reloader.sh. Needs bash and yq (mikefarah v4).
 set -euo pipefail
 # shellcheck source=extra/kubeconfig-reloader.sh
 source "$(dirname "$0")/kubeconfig-reloader.sh"
@@ -90,5 +90,27 @@ want="$dir/local/wc-local:$out/wc-generated:$out/wc-good"
 got=$(kubeconfig_paths "$dir/local/wc-local" "$configs" "$out" 2>/dev/null)
 if [[ $got == "$want" ]]; then echo "ok   merge list"; else echo "FAIL merge list: $got"; fail=1; fi
 if [[ $(yq '.users[0].user.token' "$out/wc-generated") == eyJhbGciOi ]]; then echo "ok   rebuilt token"; else echo "FAIL rebuilt token"; fail=1; fi
+
+# Downloads, with a stand-in s5cmd that copies from $dir/bucket and skips files like the real sync.
+export S3_ENDPOINT=x CREDENTIALS_FILE=x S3_BUCKET=x S3_BUCKET_PATH=x
+bucket=$dir/bucket peers=$dir/peers s3_down=
+s5cmd() {
+    local cmd=$5 dest=${*: -1} file copy
+    [[ $s3_down ]] && return 1
+    for file in "$bucket"/*; do
+        copy=$dest/$(basename "$file")
+        [[ $cmd == sync && $(wc -c < "$file") == "$(wc -c < "$copy")" && ! $file -nt $copy ]] || cp -p "$file" "$copy"
+    done
+}
+check() { if [[ $2 == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: want $3, got $2"; fail=1; fi; }
+mkdir "$bucket"
+echo token-1 > "$bucket/wc-a"; echo token-1 > "$bucket/wc-b"; touch -t 202601010000.00 "$bucket"/*
+download_peers "$peers"
+echo token-2 > "$bucket/wc-a"; touch -t 202601010000.00 "$bucket/wc-a"
+download_peers "$peers";               check "same size and time is replaced" "$(cat "$peers/wc-a")" token-2
+s3_down=1; download_peers "$peers" 2>/dev/null
+s3_down=;                              check "failed download keeps the last copy" "$(cd "$peers" && echo *)" "wc-a wc-b"
+rm "$bucket/wc-b"
+download_peers "$peers";               check "removed peer is dropped" "$(cd "$peers" && echo *)" wc-a
 
 exit $fail
